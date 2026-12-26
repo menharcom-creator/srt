@@ -1,0 +1,432 @@
+name: Build unsigned IPA
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate native sources
+        run: |
+          mkdir -p App
+          cp index.html App/index.html
+          cat > project.yml <<'EOF'
+          name: SRTBurner
+          options:
+            bundleIdPrefix: com.sideload
+          targets:
+            SRTBurner:
+              type: application
+              platform: iOS
+              deploymentTarget: "16.0"
+              sources: [App]
+              settings:
+                base:
+                  SWIFT_VERSION: "5.0"
+                  PRODUCT_BUNDLE_IDENTIFIER: com.sideload.srtburner
+              info:
+                path: Info.plist
+                properties:
+                  CFBundleDisplayName: SRT Burner
+                  CFBundleShortVersionString: "1.0"
+                  CFBundleVersion: "1"
+                  UILaunchScreen: {}
+                  NSPhotoLibraryAddUsageDescription: Saves your subtitled video to Photos.
+          EOF
+
+          cat > App/Burner.swift <<'EOF'
+          import AVFoundation
+          import CoreImage
+          import UIKit
+
+          struct Cue { let start: Double; let end: Double; let text: String }
+          struct Style { var size = 5.0; var color = "#ffffff"; var pos = "bottom"; var outline = true; var bg = false }
+          struct Fail: LocalizedError { let errorDescription: String?; init(_ m: String) { errorDescription = m } }
+
+          func parseSRT(_ data: Data) throws -> [Cue] {
+              var text = String(data: data, encoding: .utf8)
+              if data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF]) { text = String(data: data, encoding: .utf16) }
+              if text == nil {
+                  let cf: [CFStringEncodings] = [.windowsArabic, .EUC_KR, .GB_18030_2000, .shiftJIS, .big5]
+                  let list = cf.map { CFStringConvertEncodingToNSStringEncoding(CFStringEncoding($0.rawValue)) } + [String.Encoding.windowsCP1252.rawValue]
+                  var out: NSString?
+                  _ = NSString.stringEncoding(for: data, encodingOptions: [.suggestedEncodingsKey: list], convertedString: &out, usedLossyConversion: nil)
+                  text = out as String?
+              }
+              guard let raw = text else { throw Fail("Unreadable subtitle encoding. Save the SRT as UTF-8.") }
+              func time(_ s: Substring) -> Double? {
+                  let p = s.trimmingCharacters(in: .whitespaces).split(separator: " ").first?
+                      .replacingOccurrences(of: ",", with: ".").split(separator: ":").compactMap { Double($0) } ?? []
+                  return p.count == 3 ? p[0] * 3600 + p[1] * 60 + p[2] : nil
+              }
+              let lines = raw.replacingOccurrences(of: "\u{FEFF}", with: "").replacingOccurrences(of: "\r\n", with: "\n")
+                  .replacingOccurrences(of: "\r", with: "\n").components(separatedBy: "\n")
+              var cues: [Cue] = []
+              var i = 0
+              while i < lines.count {
+                  let parts = lines[i].components(separatedBy: "-->")
+                  i += 1
+                  guard parts.count == 2, let a = time(Substring(parts[0])), let b = time(Substring(parts[1])) else { continue }
+                  var body: [String] = []
+                  while i < lines.count && !lines[i].trimmingCharacters(in: .whitespaces).isEmpty && !lines[i].contains("-->") {
+                      body.append(lines[i]); i += 1
+                  }
+                  let clean = body.joined(separator: "\n").replacingOccurrences(of: "</?[a-zA-Z][^>]*>|\\{\\\\[^}]*\\}", with: "", options: .regularExpression)
+                  if !clean.isEmpty { cues.append(Cue(start: a, end: b, text: clean)) }
+              }
+              if cues.isEmpty { throw Fail("No subtitles found in this file.") }
+              return cues
+          }
+
+          final class SubtitleRenderer {
+              let cues: [Cue]; let style: Style
+              private let lock = NSLock()
+              private var last: (key: String, image: CIImage)?
+              init(cues: [Cue], style: Style) { self.cues = cues; self.style = style }
+
+              func composition(for asset: AVAsset) -> AVMutableVideoComposition {
+                  let c = AVMutableVideoComposition(asset: asset, applyingCIFiltersWithHandler: { req in
+                      let t = req.compositionTime.seconds
+                      let text = self.cues.filter { t >= $0.start && t < $0.end }.map { $0.text }.joined(separator: "\n")
+                      var out = req.sourceImage
+                      if !text.isEmpty { out = self.overlay(text, on: out) }
+                      req.finish(with: out, context: nil)
+                  })
+                  c.colorPrimaries = AVVideoColorPrimaries_ITU_R_709_2
+                  c.colorTransferFunction = AVVideoTransferFunction_ITU_R_709_2
+                  c.colorYCbCrMatrix = AVVideoYCbCrMatrix_ITU_R_709_2
+                  return c
+              }
+
+              private func overlay(_ text: String, on frame: CIImage) -> CIImage {
+                  let e = frame.extent
+                  lock.lock(); defer { lock.unlock() }
+                  if last?.key != text { last = (text, draw(text, e.width, e.height)) }
+                  let img = last!.image
+                  let margin = e.height * 0.06
+                  var y = margin
+                  if style.pos == "top" { y = e.height - img.extent.height - margin }
+                  if style.pos == "center" { y = (e.height - img.extent.height) / 2 }
+                  let moved = img.transformed(by: CGAffineTransform(translationX: e.minX + (e.width - img.extent.width) / 2, y: e.minY + y))
+                  return moved.composited(over: frame).cropped(to: e)
+              }
+
+              private func draw(_ text: String, _ w: CGFloat, _ h: CGFloat) -> CIImage {
+                  let v = UInt32(style.color.dropFirst(), radix: 16) ?? 0xFFFFFF
+                  let color = UIColor(red: CGFloat((v >> 16) & 255) / 255, green: CGFloat((v >> 8) & 255) / 255, blue: CGFloat(v & 255) / 255, alpha: 1)
+                  let para = NSMutableParagraphStyle()
+                  para.alignment = .center
+                  para.baseWritingDirection = .natural
+                  var pt = min(w, h) * CGFloat(style.size) / 100
+                  var attrs: [NSAttributedString.Key: Any] = [:]
+                  var box = CGRect.zero
+                  while true {
+                      attrs = [.font: UIFont.systemFont(ofSize: pt, weight: .semibold), .foregroundColor: color, .paragraphStyle: para]
+                      box = (text as NSString).boundingRect(with: CGSize(width: w * 0.86, height: 100000), options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: attrs, context: nil)
+                      if box.height <= h * 0.8 && (box.height <= h * 0.45 || pt < 12) || pt < 4 { break }
+                      pt *= 0.9
+                  }
+                  let pad = pt * 0.35
+                  let size = CGSize(width: ceil(box.width) + pad * 2, height: ceil(box.height) + pad * 2)
+                  let format = UIGraphicsImageRendererFormat()
+                  format.scale = 1
+                  format.preferredRange = .standard
+                  let image = UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+                      if style.bg {
+                          UIColor.black.withAlphaComponent(0.6).setFill()
+                          UIBezierPath(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: pad).fill()
+                      }
+                      let r = CGRect(x: pad, y: pad, width: size.width - pad * 2, height: size.height - pad * 2)
+                      if style.outline {
+                          var stroke = attrs
+                          stroke[.strokeColor] = UIColor.black
+                          stroke[.strokeWidth] = 14
+                          ctx.cgContext.setLineJoin(.round)
+                          (text as NSString).draw(with: r, options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: stroke, context: nil)
+                      }
+                      (text as NSString).draw(with: r, options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: attrs, context: nil)
+                  }
+                  return CIImage(cgImage: image.cgImage!)
+              }
+          }
+
+          final class Burner {
+              var cancelled = false
+
+              func run(asset: AVURLAsset, renderer: SubtitleRenderer, output: URL, type: AVFileType,
+                       progress: @escaping (Double) -> Void, done: @escaping (Error?) -> Void) {
+                  do {
+                      guard let video = asset.tracks(withMediaType: .video).first else { throw Fail("No video track.") }
+                      try? FileManager.default.removeItem(at: output)
+                      let reader = try AVAssetReader(asset: asset)
+                      let writer = try AVAssetWriter(outputURL: output, fileType: type)
+                      writer.metadata = asset.metadata
+                      let comp = renderer.composition(for: asset)
+                      let vOut = AVAssetReaderVideoCompositionOutput(videoTracks: [video], videoSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange])
+                      vOut.videoComposition = comp
+                      let hevc = video.formatDescriptions.contains { CMFormatDescriptionGetMediaSubType($0 as! CMFormatDescription) == kCMVideoCodecType_HEVC }
+                      var props: [String: Any] = [AVVideoAverageBitRateKey: Int(max(video.estimatedDataRate, 500_000)),
+                                                  AVVideoExpectedSourceFrameRateKey: Int(video.nominalFrameRate.rounded())]
+                      if !hevc { props[AVVideoProfileLevelKey] = AVVideoProfileLevelH264HighAutoLevel }
+                      let vIn = AVAssetWriterInput(mediaType: .video, outputSettings: [
+                          AVVideoCodecKey: hevc ? AVVideoCodecType.hevc : AVVideoCodecType.h264,
+                          AVVideoWidthKey: Int(comp.renderSize.width), AVVideoHeightKey: Int(comp.renderSize.height),
+                          AVVideoCompressionPropertiesKey: props])
+                      var pairs: [(AVAssetReaderOutput, AVAssetWriterInput)] = [(vOut, vIn)]
+                      for a in asset.tracks(withMediaType: .audio) {
+                          let hint = a.formatDescriptions.first.map { $0 as! CMFormatDescription }
+                          pairs.append((AVAssetReaderTrackOutput(track: a, outputSettings: nil),
+                                        AVAssetWriterInput(mediaType: .audio, outputSettings: nil, sourceFormatHint: hint)))
+                      }
+                      for (o, i) in pairs {
+                          i.expectsMediaDataInRealTime = false
+                          guard reader.canAdd(o), writer.canAdd(i) else { throw Fail("This video or audio format is not supported.") }
+                          reader.add(o); writer.add(i)
+                      }
+                      guard reader.startReading() else { throw reader.error ?? Fail("Cannot read video.") }
+                      guard writer.startWriting() else { throw writer.error ?? Fail("Cannot write video.") }
+                      writer.startSession(atSourceTime: .zero)
+                      let total = max(asset.duration.seconds, 0.001)
+                      let group = DispatchGroup()
+                      for (n, (o, i)) in pairs.enumerated() {
+                          group.enter()
+                          var finished = false
+                          i.requestMediaDataWhenReady(on: DispatchQueue(label: "track\(n)")) {
+                              while !finished && i.isReadyForMoreMediaData {
+                                  autoreleasepool {
+                                      if !self.cancelled, let s = o.copyNextSampleBuffer(), i.append(s) {
+                                          if n == 0 { progress(min(CMSampleBufferGetPresentationTimeStamp(s).seconds / total, 1)) }
+                                      } else {
+                                          finished = true; i.markAsFinished(); group.leave()
+                                      }
+                                  }
+                              }
+                          }
+                      }
+                      group.notify(queue: .main) {
+                          if self.cancelled || reader.status == .failed || writer.status == .failed {
+                              let err: Error = self.cancelled ? Fail("Cancelled.") : (writer.error ?? reader.error ?? Fail("Export failed."))
+                              reader.cancelReading()
+                              if writer.status == .writing { writer.cancelWriting() }
+                              try? FileManager.default.removeItem(at: output)
+                              done(err)
+                          } else {
+                              writer.finishWriting { DispatchQueue.main.async { done(writer.error) } }
+                          }
+                      }
+                  } catch { done(error) }
+              }
+          }
+          EOF
+
+          cat > App/App.swift <<'EOF'
+          import SwiftUI
+          import WebKit
+          import AVKit
+          import PhotosUI
+          import Photos
+          import UniformTypeIdentifiers
+
+          @main struct SRTBurnerApp: App {
+              var body: some Scene { WindowGroup { Web().ignoresSafeArea() } }
+          }
+
+          struct Web: UIViewRepresentable {
+              func makeCoordinator() -> Bridge { Bridge() }
+              func makeUIView(context: Context) -> WKWebView {
+                  let config = WKWebViewConfiguration()
+                  config.userContentController.add(context.coordinator, name: "app")
+                  let view = WKWebView(frame: .zero, configuration: config)
+                  context.coordinator.web = view
+                  let page = Bundle.main.url(forResource: "index", withExtension: "html")!
+                  view.loadFileURL(page, allowingReadAccessTo: page)
+                  return view
+              }
+              func updateUIView(_ uiView: WKWebView, context: Context) {}
+          }
+
+          @MainActor final class Bridge: NSObject, WKScriptMessageHandler, PHPickerViewControllerDelegate, UIDocumentPickerDelegate {
+              weak var web: WKWebView?
+              var video: URL?, srt: URL?, output: URL?
+              var cues: [Cue] = []
+              var style = Style()
+              var burner: Burner?
+              var picking = ""
+              var name = ""
+
+              func ui(_ d: [String: Any]) {
+                  guard let j = try? JSONSerialization.data(withJSONObject: d), let s = String(data: j, encoding: .utf8) else { return }
+                  web?.evaluateJavaScript("ui(\(s))")
+              }
+              func say(_ m: String) { ui(["status": m]) }
+              var top: UIViewController? {
+                  var v = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first?.windows.first?.rootViewController
+                  while let p = v?.presentedViewController { v = p }
+                  return v
+              }
+
+              func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
+                  guard let m = message.body as? [String: Any], let action = m["a"] as? String else { return }
+                  style = Style(size: (m["size"] as? NSNumber)?.doubleValue ?? 5, color: m["color"] as? String ?? "#ffffff",
+                                pos: m["pos"] as? String ?? "bottom", outline: m["outline"] as? Bool ?? true, bg: m["bg"] as? Bool ?? false)
+                  name = (m["name"] as? String ?? "").components(separatedBy: CharacterSet(charactersIn: "/\\:")).joined(separator: "-")
+                  switch action {
+                  case "photos":
+                      var cfg = PHPickerConfiguration()
+                      cfg.filter = .videos
+                      cfg.preferredAssetRepresentationMode = .current
+                      let p = PHPickerViewController(configuration: cfg)
+                      p.delegate = self
+                      top?.present(p, animated: true)
+                  case "videoFile", "srt":
+                      picking = action
+                      let p = UIDocumentPickerViewController(forOpeningContentTypes: action == "srt" ? [.data] : [.movie], asCopy: true)
+                      p.delegate = self
+                      top?.present(p, animated: true)
+                  case "style":
+                      output = nil
+                      ui(["done": false, "progress": 0])
+                  case "preview":
+                      guard let video = video else { return }
+                      let asset = AVURLAsset(url: video)
+                      let item = AVPlayerItem(asset: asset)
+                      item.videoComposition = SubtitleRenderer(cues: cues, style: style).composition(for: asset)
+                      let pc = AVPlayerViewController()
+                      pc.player = AVPlayer(playerItem: item)
+                      try? AVAudioSession.sharedInstance().setCategory(.playback)
+                      top?.present(pc, animated: true) { pc.player?.play() }
+                  case "insert": insert()
+                  case "cancel": burner?.cancelled = true
+                  case "savePhotos": savePhotos()
+                  case "saveFiles": saveFiles()
+                  default: break
+                  }
+              }
+
+              func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+                  picker.dismiss(animated: true)
+                  guard let provider = results.first?.itemProvider else { return }
+                  say("Loading video…")
+                  provider.loadFileRepresentation(forTypeIdentifier: UTType.movie.identifier) { url, error in
+                      var copy: URL?
+                      if let url = url {
+                          let dest = FileManager.default.temporaryDirectory.appendingPathComponent(url.lastPathComponent)
+                          try? FileManager.default.removeItem(at: dest)
+                          if (try? FileManager.default.copyItem(at: url, to: dest)) != nil { copy = dest }
+                      }
+                      DispatchQueue.main.async {
+                          if let copy = copy { self.setVideo(copy) } else { self.say("Could not load video. \(error?.localizedDescription ?? "")") }
+                      }
+                  }
+              }
+
+              func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+                  guard let url = urls.first else { return }
+                  if picking == "videoFile" { setVideo(url) }
+                  if picking == "srt" {
+                      do {
+                          guard url.pathExtension.lowercased() == "srt" else { throw Fail("Choose a file ending in .srt.") }
+                          cues = try parseSRT(Data(contentsOf: url))
+                          srt = url; output = nil
+                          ui(["srt": "\(url.lastPathComponent) (\(cues.count) lines)", "ready": video != nil, "done": false, "status": "Subtitle loaded."])
+                      } catch { say(error.localizedDescription) }
+                  }
+                  if picking == "export" { say("Video and subtitle saved to Files.") }
+                  picking = ""
+              }
+
+              func fileSize(_ u: URL) -> String {
+                  let n = (try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                  return ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .file)
+              }
+
+              func setVideo(_ url: URL) {
+                  video = url; output = nil
+                  let asset = AVURLAsset(url: url)
+                  let rate = asset.tracks.reduce(0.0) { $0 + Double($1.estimatedDataRate) }
+                  let est = ByteCountFormatter.string(fromByteCount: Int64(rate * asset.duration.seconds / 8), countStyle: .file)
+                  ui(["video": url.lastPathComponent, "size": "Original size: \(fileSize(url))", "est": "Estimated output: about \(est)",
+                      "name": url.deletingPathExtension().lastPathComponent + "_subtitled", "ready": srt != nil, "done": false, "progress": 0, "status": "Video loaded."])
+              }
+
+              var outputName: String { name.isEmpty ? "subtitled" : name }
+
+              func insert() {
+                  guard let video = video, !cues.isEmpty else { return }
+                  let mp4 = ["mp4", "m4v"].contains(video.pathExtension.lowercased())
+                  let dir = FileManager.default.temporaryDirectory.appendingPathComponent("export")
+                  try? FileManager.default.removeItem(at: dir)
+                  try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                  let out = dir.appendingPathComponent(outputName + (mp4 ? ".mp4" : ".mov"))
+                  let b = Burner()
+                  burner = b
+                  output = nil
+                  UIApplication.shared.isIdleTimerDisabled = true
+                  ui(["busy": true, "done": false, "progress": 0, "status": "Starting… keep the app open."])
+                  let start = Date()
+                  var shown = Date.distantPast
+                  b.run(asset: AVURLAsset(url: video), renderer: SubtitleRenderer(cues: cues, style: style), output: out, type: mp4 ? .mp4 : .mov, progress: { p in
+                      guard p > 0, Date().timeIntervalSince(shown) > 0.5 else { return }
+                      shown = Date()
+                      let left = Int(Date().timeIntervalSince(start) * (1 - p) / p)
+                      DispatchQueue.main.async { self.ui(["progress": p, "status": "\(Int(p * 100))%, about \(left / 60)m \(left % 60)s left"]) }
+                  }, done: { error in
+                      UIApplication.shared.isIdleTimerDisabled = false
+                      if let error = error {
+                          self.ui(["busy": false, "progress": 0, "status": error.localizedDescription])
+                      } else {
+                          self.output = out
+                          self.ui(["busy": false, "done": true, "progress": 1, "status": "Done. Output size: \(self.fileSize(out)). Now export it."])
+                      }
+                  })
+              }
+
+              func renamed() -> URL? {
+                  guard let out = output else { return nil }
+                  let dest = out.deletingLastPathComponent().appendingPathComponent(outputName + "." + out.pathExtension)
+                  if dest != out, (try? FileManager.default.moveItem(at: out, to: dest)) != nil { output = dest }
+                  return output
+              }
+
+              func savePhotos() {
+                  guard let file = renamed() else { return }
+                  PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+                      guard status == .authorized || status == .limited else {
+                          DispatchQueue.main.async { self.say("Allow Photos access in Settings.") }
+                          return
+                      }
+                      PHPhotoLibrary.shared().performChanges({
+                          let options = PHAssetResourceCreationOptions()
+                          options.originalFilename = file.lastPathComponent
+                          PHAssetCreationRequest.forAsset().addResource(with: .video, fileURL: file, options: options)
+                      }) { ok, error in
+                          DispatchQueue.main.async { self.say(ok ? "Saved to Photos." : "Save failed: \(error?.localizedDescription ?? "")") }
+                      }
+                  }
+              }
+
+              func saveFiles() {
+                  guard let file = renamed(), let srt = srt else { return }
+                  let copy = file.deletingPathExtension().appendingPathExtension("srt")
+                  try? FileManager.default.removeItem(at: copy)
+                  try? FileManager.default.copyItem(at: srt, to: copy)
+                  picking = "export"
+                  let p = UIDocumentPickerViewController(forExporting: [file, copy], asCopy: true)
+                  p.delegate = self
+                  top?.present(p, animated: true)
+              }
+          }
+          EOF
+      - name: Build IPA
+        run: |
+          brew install xcodegen
+          xcodegen generate
+          xcodebuild -project SRTBurner.xcodeproj -target SRTBurner -sdk iphoneos -configuration Release \
+            SYMROOT="$PWD/build" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+          mkdir Payload
+          cp -R build/Release-iphoneos/SRTBurner.app Payload/
+          zip -qry SRTBurner-unsigned.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SRTBurner-unsigned-ipa
+          path: SRTBurner-unsigned.ipa
+          if-no-files-found: error
