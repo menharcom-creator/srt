@@ -27,10 +27,13 @@ jobs:
                 path: Info.plist
                 properties:
                   CFBundleDisplayName: SRT Burner
-                  CFBundleShortVersionString: "1.0"
-                  CFBundleVersion: "1"
+                  CFBundleShortVersionString: "1.2"
+                  CFBundleVersion: "3"
                   UILaunchScreen: {}
                   NSPhotoLibraryAddUsageDescription: Saves your subtitled video to Photos.
+                  NSPhotoLibraryUsageDescription: Saves your subtitled video to Photos.
+                  UIFileSharingEnabled: true
+                  LSSupportsOpeningDocumentsInPlace: true
           EOF
 
           cat > App/Burner.swift <<'EOF'
@@ -226,7 +229,29 @@ jobs:
           import Photos
           import UniformTypeIdentifiers
 
+          func addToPhotos(_ file: URL, finish: @escaping @Sendable (String) -> Void) {
+              PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+                  guard status == .authorized || status == .limited else {
+                      finish("Allow Photos access for SRT Burner in Settings.")
+                      return
+                  }
+                  PHPhotoLibrary.shared().performChanges({
+                      let options = PHAssetResourceCreationOptions()
+                      options.originalFilename = file.lastPathComponent
+                      PHAssetCreationRequest.forAsset().addResource(with: .video, fileURL: file, options: options)
+                  }) { ok, error in
+                      finish(ok ? "Saved to Photos." : "Save failed: \(error?.localizedDescription ?? "unknown error")")
+                  }
+              }
+          }
+
+          let stepFile = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("last-step.txt")
+          func note(_ step: String) { try? step.write(to: stepFile, atomically: true, encoding: .utf8) }
+
           @main struct SRTBurnerApp: App {
+              init() {
+                  NSSetUncaughtExceptionHandler { e in note("crash: \(e.name.rawValue): \(e.reason ?? "")") }
+              }
               var body: some Scene { WindowGroup { Web().ignoresSafeArea() } }
           }
 
@@ -237,6 +262,7 @@ jobs:
                   config.userContentController.add(context.coordinator, name: "app")
                   let view = WKWebView(frame: .zero, configuration: config)
                   context.coordinator.web = view
+                  view.navigationDelegate = context.coordinator
                   let page = Bundle.main.url(forResource: "index", withExtension: "html")!
                   view.loadFileURL(page, allowingReadAccessTo: page)
                   return view
@@ -244,13 +270,14 @@ jobs:
               func updateUIView(_ uiView: WKWebView, context: Context) {}
           }
 
-          @MainActor final class Bridge: NSObject, WKScriptMessageHandler, PHPickerViewControllerDelegate, UIDocumentPickerDelegate {
+          @MainActor final class Bridge: NSObject, WKNavigationDelegate, WKScriptMessageHandler, PHPickerViewControllerDelegate, UIDocumentPickerDelegate {
               weak var web: WKWebView?
               var video: URL?, srt: URL?, output: URL?
               var cues: [Cue] = []
               var style = Style()
               var burner: Burner?
               var picking = ""
+              var shown = Date.distantPast
               var name = ""
 
               func ui(_ d: [String: Any]) {
@@ -258,6 +285,10 @@ jobs:
                   web?.evaluateJavaScript("ui(\(s))")
               }
               func say(_ m: String) { ui(["status": m]) }
+              func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+                  let last = (try? String(contentsOf: stepFile, encoding: .utf8)) ?? "ok"
+                  say(last == "ok" ? "Version 1.2. Choose a video and a subtitle file." : "Version 1.2. Last time the app stopped at: \(last)")
+              }
               var top: UIViewController? {
                   var v = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first?.windows.first?.rootViewController
                   while let p = v?.presentedViewController { v = p }
@@ -363,19 +394,25 @@ jobs:
                   UIApplication.shared.isIdleTimerDisabled = true
                   ui(["busy": true, "done": false, "progress": 0, "status": "Starting… keep the app open."])
                   let start = Date()
-                  var shown = Date.distantPast
-                  b.run(asset: AVURLAsset(url: video), renderer: SubtitleRenderer(cues: cues, style: style), output: out, type: mp4 ? .mp4 : .mov, progress: { p in
-                      guard p > 0, Date().timeIntervalSince(shown) > 0.5 else { return }
-                      shown = Date()
-                      let left = Int(Date().timeIntervalSince(start) * (1 - p) / p)
-                      DispatchQueue.main.async { self.ui(["progress": p, "status": "\(Int(p * 100))%, about \(left / 60)m \(left % 60)s left"]) }
+                  shown = Date.distantPast
+                  note("starting export")
+                  b.run(asset: AVURLAsset(url: video), renderer: SubtitleRenderer(cues: cues, style: style), output: out, type: mp4 ? .mp4 : .mov, progress: { @Sendable p in
+                      DispatchQueue.main.async {
+                          guard b.cancelled == false, self.output == nil, p > 0, Date().timeIntervalSince(self.shown) > 0.5 else { return }
+                          self.shown = Date()
+                          let left = Int(Date().timeIntervalSince(start) * (1 - p) / p)
+                          note("exporting at \(Int(p * 100))%")
+                          self.ui(["progress": p, "status": "\(Int(p * 100))%, about \(left / 60)m \(left % 60)s left"])
+                      }
                   }, done: { error in
                       UIApplication.shared.isIdleTimerDisabled = false
                       if let error = error {
+                          note("ok")
                           self.ui(["busy": false, "progress": 0, "status": error.localizedDescription])
                       } else {
                           self.output = out
                           self.ui(["busy": false, "done": true, "progress": 1, "status": "Done. Output size: \(self.fileSize(out)). Now export it."])
+                          self.saveFiles()
                       }
                   })
               }
@@ -388,31 +425,36 @@ jobs:
               }
 
               func savePhotos() {
-                  guard let file = renamed() else { return }
-                  PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
-                      guard status == .authorized || status == .limited else {
-                          DispatchQueue.main.async { self.say("Allow Photos access in Settings.") }
-                          return
-                      }
-                      PHPhotoLibrary.shared().performChanges({
-                          let options = PHAssetResourceCreationOptions()
-                          options.originalFilename = file.lastPathComponent
-                          PHAssetCreationRequest.forAsset().addResource(with: .video, fileURL: file, options: options)
-                      }) { ok, error in
-                          DispatchQueue.main.async { self.say(ok ? "Saved to Photos." : "Save failed: \(error?.localizedDescription ?? "")") }
-                      }
+                  guard let file = renamed(), FileManager.default.fileExists(atPath: file.path) else {
+                      say("Exported video is missing. Insert the subtitle again.")
+                      return
                   }
+                  say("Saving to Photos…")
+                  note("saving to Photos")
+                  addToPhotos(file) { message in DispatchQueue.main.async { note("ok"); self.say(message) } }
               }
 
               func saveFiles() {
-                  guard let file = renamed(), let srt = srt else { return }
-                  let copy = file.deletingPathExtension().appendingPathExtension("srt")
-                  try? FileManager.default.removeItem(at: copy)
-                  try? FileManager.default.copyItem(at: srt, to: copy)
-                  picking = "export"
-                  let p = UIDocumentPickerViewController(forExporting: [file, copy], asCopy: true)
-                  p.delegate = self
-                  top?.present(p, animated: true)
+                  guard let file = renamed(), let srt = srt, FileManager.default.fileExists(atPath: file.path) else {
+                      say("Exported video is missing. Insert the subtitle again.")
+                      return
+                  }
+                  let fm = FileManager.default
+                  note("saving to Files")
+                  defer { note("ok") }
+                  do {
+                      let docs = try fm.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+                      var base = outputName
+                      var n = 2
+                      while fm.fileExists(atPath: docs.appendingPathComponent(base + "." + file.pathExtension).path) {
+                          base = "\(outputName) \(n)"; n += 1
+                      }
+                      try fm.copyItem(at: file, to: docs.appendingPathComponent(base + "." + file.pathExtension))
+                      let sub = docs.appendingPathComponent(base + ".srt")
+                      try? fm.removeItem(at: sub)
+                      try fm.copyItem(at: srt, to: sub)
+                      say("Saved. Open Files, then On My iPhone, then SRT Burner.")
+                  } catch { say("Save failed: \(error.localizedDescription)") }
               }
           }
           EOF
@@ -422,6 +464,7 @@ jobs:
           xcodegen generate
           xcodebuild -project SRTBurner.xcodeproj -target SRTBurner -sdk iphoneos -configuration Release \
             SYMROOT="$PWD/build" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+          plutil -extract NSPhotoLibraryAddUsageDescription raw build/Release-iphoneos/SRTBurner.app/Info.plist
           mkdir Payload
           cp -R build/Release-iphoneos/SRTBurner.app Payload/
           zip -qry SRTBurner-unsigned.ipa Payload
