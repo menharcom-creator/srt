@@ -27,8 +27,8 @@ jobs:
                 path: Info.plist
                 properties:
                   CFBundleDisplayName: SRT Burner
-                  CFBundleShortVersionString: "1.2"
-                  CFBundleVersion: "3"
+                  CFBundleShortVersionString: "1.3"
+                  CFBundleVersion: "4"
                   UILaunchScreen: {}
                   NSPhotoLibraryAddUsageDescription: Saves your subtitled video to Photos.
                   NSPhotoLibraryUsageDescription: Saves your subtitled video to Photos.
@@ -274,6 +274,7 @@ jobs:
               weak var web: WKWebView?
               var video: URL?, srt: URL?, output: URL?
               var cues: [Cue] = []
+              var srtData = Data()
               var style = Style()
               var burner: Burner?
               var picking = ""
@@ -287,7 +288,7 @@ jobs:
               func say(_ m: String) { ui(["status": m]) }
               func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
                   let last = (try? String(contentsOf: stepFile, encoding: .utf8)) ?? "ok"
-                  say(last == "ok" ? "Version 1.2. Choose a video and a subtitle file." : "Version 1.2. Last time the app stopped at: \(last)")
+                  say(last == "ok" ? "Version 1.3. Choose a video and a subtitle file." : "Version 1.3. Last time the app stopped at: \(last)")
               }
               var top: UIViewController? {
                   var v = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first?.windows.first?.rootViewController
@@ -356,7 +357,9 @@ jobs:
                   if picking == "srt" {
                       do {
                           guard url.pathExtension.lowercased() == "srt" else { throw Fail("Choose a file ending in .srt.") }
-                          cues = try parseSRT(Data(contentsOf: url))
+                          let data = try Data(contentsOf: url)
+                          cues = try parseSRT(data)
+                          srtData = data
                           srt = url; output = nil
                           ui(["srt": "\(url.lastPathComponent) (\(cues.count) lines)", "ready": video != nil, "done": false, "status": "Subtitle loaded."])
                       } catch { say(error.localizedDescription) }
@@ -370,7 +373,17 @@ jobs:
                   return ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .file)
               }
 
-              func setVideo(_ url: URL) {
+              func keep(_ url: URL) -> URL {
+                  let fm = FileManager.default
+                  let dir = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("input")
+                  try? fm.removeItem(at: dir)
+                  try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                  let dest = dir.appendingPathComponent(url.lastPathComponent)
+                  return (try? fm.copyItem(at: url, to: dest)) != nil ? dest : url
+              }
+
+              func setVideo(_ picked: URL) {
+                  let url = keep(picked)
                   video = url; output = nil
                   let asset = AVURLAsset(url: url)
                   let rate = asset.tracks.reduce(0.0) { $0 + Double($1.estimatedDataRate) }
@@ -435,7 +448,7 @@ jobs:
               }
 
               func saveFiles() {
-                  guard let file = renamed(), let srt = srt, FileManager.default.fileExists(atPath: file.path) else {
+                  guard let file = renamed(), !srtData.isEmpty, FileManager.default.fileExists(atPath: file.path) else {
                       say("Exported video is missing. Insert the subtitle again.")
                       return
                   }
@@ -451,9 +464,8 @@ jobs:
                       }
                       try fm.copyItem(at: file, to: docs.appendingPathComponent(base + "." + file.pathExtension))
                       let sub = docs.appendingPathComponent(base + ".srt")
-                      try? fm.removeItem(at: sub)
-                      try fm.copyItem(at: srt, to: sub)
-                      say("Saved. Open Files, then On My iPhone, then SRT Burner.")
+                      try srtData.write(to: sub, options: .atomic)
+                      say("Saved \(base). Open Files, then On My iPhone, then SRT Burner.")
                   } catch { say("Save failed: \(error.localizedDescription)") }
               }
           }
