@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>SRT Burner</title>
+<style>
+:root{color-scheme:light dark;--bg:#eef0f4;--card:#fff;--ink:#14161c;--mute:#666d7c;--line:#d8dce5;--cue:#ffd60a}
+@media(prefers-color-scheme:dark){:root{--bg:#12141a;--card:#1d2029;--ink:#f2f3f7;--mute:#9aa1b2;--line:#333847}}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px -apple-system,sans-serif;padding:calc(env(safe-area-inset-top) + 16px) 16px calc(env(safe-area-inset-bottom) + 24px)}
+h1{font-size:28px;margin:0 0 14px}
+section{background:var(--card);border-radius:14px;padding:14px;margin-bottom:12px}
+button,select,input[type=text]{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px;width:100%;box-sizing:border-box}
+button{font-weight:600;margin-top:8px}
+.go{background:var(--cue);color:#14161c;border:0}
+button:disabled{opacity:.4}
+.two{display:flex;gap:8px}
+p{margin:6px 0 0;color:var(--mute);overflow-wrap:anywhere}
+label{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:8px 0}
+label select{width:55%}
+progress{width:100%;accent-color:var(--cue)}
+</style>
+</head>
+<body>
+<h1>SRT Burner</h1>
+<section>
+  <b>1. Select video</b>
+  <div class="two"><button data-a="photos">From Photos</button><button data-a="videoFile">From Files</button></div>
+  <p id="video">No video selected</p>
+  <p id="size"></p>
+</section>
+<section>
+  <b>2. Select SRT subtitle</b>
+  <button data-a="srt">Choose .srt file</button>
+  <p id="srt">No subtitle selected</p>
+</section>
+<section>
+  <label>Font size <input id="fs" type="range" min="3" max="9" step="0.5" value="5"></label>
+  <label>Text color <input id="color" type="color" value="#ffffff"></label>
+  <label>Position <select id="pos"><option value="bottom">Bottom</option><option value="center">Center</option><option value="top">Top</option></select></label>
+  <label>Outline <input id="outline" type="checkbox" checked></label>
+  <label>Background box <input id="bg" type="checkbox"></label>
+  <button data-a="preview" class="need">3. Preview video</button>
+</section>
+<section>
+  <label>File name <input id="name" type="text" placeholder="my_video_subtitled"></label>
+  <p id="est"></p>
+  <button data-a="insert" class="need go">4. Insert subtitle</button>
+  <progress id="bar" max="1" value="0"></progress>
+  <p id="status">Choose a video and a subtitle file to start.</p>
+  <button data-a="cancel" id="cancel" hidden>Cancel</button>
+  <b>5. Export video</b>
+  <div class="two"><button data-a="savePhotos" class="done">Save to Photos</button><button data-a="saveFiles" class="done">Save to Files</button></div>
+</section>
+<script>
+const $ = id => document.getElementById(id);
+const state = {ready:false, done:false, busy:false};
+function send(a){
+  window.webkit?.messageHandlers.app.postMessage({a, size:+$('fs').value, color:$('color').value,
+    pos:$('pos').value, outline:$('outline').checked, bg:$('bg').checked, name:$('name').value});
+}
+function ui(u){
+  Object.assign(state, u);
+  for (const k of ['video','size','srt','est','status']) if (k in u) $(k).textContent = u[k];
+  if ('progress' in u) $('bar').value = u.progress;
+  if ('name' in u) $('name').value = u.name;
+  document.querySelectorAll('button,select,input').forEach(e => e.disabled = state.busy);
+  document.querySelectorAll('.need').forEach(e => e.disabled = state.busy || !state.ready);
+  document.querySelectorAll('.done').forEach(e => e.disabled = state.busy || !state.done);
+  $('cancel').hidden = !state.busy; $('cancel').disabled = false;
+}
+document.querySelectorAll('[data-a]').forEach(b => b.onclick = () => send(b.dataset.a));
+['fs','color','pos','outline','bg'].forEach(id => $(id).onchange = () => send('style'));
+ui({});
+</script>
+</body>
+</html>
