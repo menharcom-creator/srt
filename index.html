@@ -13,6 +13,8 @@ section{background:var(--card);border-radius:14px;padding:14px;margin-bottom:12p
 button,select,input[type=text]{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px;width:100%;box-sizing:border-box}
 button{font-weight:600;margin-top:8px}
 .go{background:var(--cue);color:#14161c;border:0}
+button{touch-action:manipulation}
+button:active{opacity:.6;transform:scale(.97)}
 button:disabled{opacity:.4}
 .two{display:flex;gap:8px}
 p{margin:6px 0 0;color:var(--mute);overflow-wrap:anywhere}
@@ -56,6 +58,7 @@ progress{width:100%;accent-color:var(--cue)}
 const $ = id => document.getElementById(id);
 const state = {ready:false, done:false, busy:false};
 function send(a){
+  if (a.startsWith('save')) $('status').textContent = 'Button tapped. Saving…';
   window.webkit?.messageHandlers.app.postMessage({a, size:+$('fs').value, color:$('color').value,
     pos:$('pos').value, outline:$('outline').checked, bg:$('bg').checked, name:$('name').value});
 }
